@@ -281,7 +281,11 @@ func TestProperty6_AdmittedTrueGateAdmits(t *testing.T) {
 		t.Fatalf("expected 1 acquire, got %d", len(stub.acquireReqs))
 	}
 	got := stub.acquireReqs[0]
-	if want := "192.0.2.1|vless|" + testNodeID; got.GetDeviceKey() != want {
+	// The fingerprint is the source address alone — it used to append the
+	// inbound tag, which made one phone with several configs count as several
+	// devices. RemoteStore still appends the node id, so the manager keys per
+	// node and two nodes never share a slot.
+	if want := "192.0.2.1|" + testNodeID; got.GetDeviceKey() != want {
 		t.Fatalf("device_key = %q, want %q", got.GetDeviceKey(), want)
 	}
 	if got.GetMaxDevices() != 2 {

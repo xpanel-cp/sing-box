@@ -24,25 +24,6 @@ func mdWithSource(addr string, port uint16, inbound, network string) adapter.Inb
 	}
 }
 
-func TestSourceIPFingerprinter_CompositeIncludesInbound(t *testing.T) {
-	fp := SourceIPFingerprinter{}
-
-	k1, ok1 := fp.Identify(mdWithSource("203.0.113.7", 12345, "vless-tls", "tcp"))
-	k2, ok2 := fp.Identify(mdWithSource("203.0.113.7", 54321, "hysteria2-udp", "udp"))
-	if !ok1 || !ok2 {
-		t.Fatalf("expected both identifiable, got ok1=%v ok2=%v", ok1, ok2)
-	}
-	if k1 == k2 {
-		t.Fatalf("same IP on different inbounds must yield distinct keys, both = %q", k1)
-	}
-	if k1 != "203.0.113.7|vless-tls" {
-		t.Fatalf("unexpected key1 %q", k1)
-	}
-	if k2 != "203.0.113.7|hysteria2-udp" {
-		t.Fatalf("unexpected key2 %q", k2)
-	}
-}
-
 func TestSourceIPFingerprinter_Deterministic(t *testing.T) {
 	fp := SourceIPFingerprinter{}
 	// Same IP + same inbound, different ephemeral ports, must be identical.
@@ -58,13 +39,13 @@ func TestSourceIPFingerprinter_PortAndZoneStripped(t *testing.T) {
 
 	// IPv4: port must not appear.
 	k4, ok := fp.Identify(mdWithSource("192.0.2.10", 8080, "in", "tcp"))
-	if !ok || k4 != "192.0.2.10|in" {
+	if !ok || k4 != "192.0.2.10" {
 		t.Fatalf("ipv4 key should exclude port, got %q ok=%v", k4, ok)
 	}
 
 	// IPv6: port must not appear.
 	k6, ok := fp.Identify(mdWithSource("2001:db8::1", 8080, "in", "tcp"))
-	if !ok || k6 != "2001:db8::1|in" {
+	if !ok || k6 != "2001:db8::1" {
 		t.Fatalf("ipv6 key should exclude port, got %q ok=%v", k6, ok)
 	}
 
@@ -78,7 +59,7 @@ func TestSourceIPFingerprinter_PortAndZoneStripped(t *testing.T) {
 	if !ok {
 		t.Fatalf("zoned ipv6 should be identifiable")
 	}
-	if kz != "fe80::1|in" {
+	if kz != "fe80::1" {
 		t.Fatalf("zone must be stripped, got %q", kz)
 	}
 
@@ -89,16 +70,50 @@ func TestSourceIPFingerprinter_PortAndZoneStripped(t *testing.T) {
 		Network: "tcp",
 		Source:  M.Socksaddr{Addr: mapped, Port: 1},
 	})
-	if !ok || km != "192.0.2.20|in" {
+	if !ok || km != "192.0.2.20" {
 		t.Fatalf("4-in-6 should unmap to ipv4, got %q ok=%v", km, ok)
 	}
 }
 
-func TestSourceIPFingerprinter_InboundFallbackToNetwork(t *testing.T) {
+// TestSourceIPFingerprinter_OneAddressIsOneDevice is the behaviour that replaced
+// the inbound/network discriminator this test used to assert.
+//
+// The key used to be "<ip>|<inbound>", so one phone with four configs from a
+// single subscription counted as four devices: with a limit of two, two of that
+// person's own configs stopped working while they had one device connected.
+// Operators reported it as the device limit being broken, and it was — it
+// counted configs, not devices.
+//
+// The key is now the address alone, so neither the inbound nor the network can
+// split one device into several.
+func TestSourceIPFingerprinter_OneAddressIsOneDevice(t *testing.T) {
 	fp := SourceIPFingerprinter{}
-	k, ok := fp.Identify(mdWithSource("192.0.2.30", 1, "", "udp"))
-	if !ok || k != "192.0.2.30|udp" {
-		t.Fatalf("expected fallback to network, got %q ok=%v", k, ok)
+
+	// The same address across four inbounds and both networks is one key.
+	var keys []string
+	for _, md := range []adapter.InboundContext{
+		mdWithSource("192.0.2.30", 1, "vless-443", "tcp"),
+		mdWithSource("192.0.2.30", 2, "vless-8443", "tcp"),
+		mdWithSource("192.0.2.30", 3, "trojan-443", "tcp"),
+		mdWithSource("192.0.2.30", 4, "", "udp"), // no tag: still the address
+	} {
+		k, ok := fp.Identify(md)
+		if !ok {
+			t.Fatalf("identify failed for %+v", md.Inbound)
+		}
+		keys = append(keys, k)
+	}
+	for i, k := range keys {
+		if k != "192.0.2.30" {
+			t.Errorf("key[%d] = %q; one address must be one device key", i, k)
+		}
+	}
+
+	// And two different addresses remain two devices.
+	a, _ := fp.Identify(mdWithSource("192.0.2.30", 1, "vless-443", "tcp"))
+	b, _ := fp.Identify(mdWithSource("192.0.2.31", 1, "vless-443", "tcp"))
+	if a == b {
+		t.Error("different addresses must still be different devices")
 	}
 }
 

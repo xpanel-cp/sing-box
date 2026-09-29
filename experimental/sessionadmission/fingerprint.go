@@ -61,14 +61,20 @@ func (SourceIPFingerprinter) Identify(md adapter.InboundContext) (string, bool) 
 	// because we read the Addr field, not AddrPort.
 	ip := md.Source.Addr.Unmap().WithZone("").String()
 
-	// Inbound discriminator: prefer the configured inbound tag, fall back to the
-	// network/protocol when no tag is set. Either way the same IP on a different
-	// inbound yields a different key.
-	inbound := md.Inbound
-	if inbound == "" {
-		inbound = md.Network
-	}
-	return ip + "|" + inbound, true
+	// The key is the ADDRESS ALONE. It used to append the inbound tag, so the
+	// same address on a different inbound produced a different key and counted
+	// as another device.
+	//
+	// A subscription hands one person several inbounds and a client app opens
+	// more than one of them at once, so a single phone with four configs
+	// consumed four device slots: with a limit of two, two of that person's own
+	// configs stopped working while they had one device connected. Operators
+	// reported it as the device limit being broken, and it was — it counted
+	// configs, not devices.
+	//
+	// Dropping the tag makes the key mean what this type is named for, and what
+	// "device limit" means to the person setting it.
+	return ip, true
 }
 
 // Compile-time assertion that the v1 fingerprinter satisfies the interface the
