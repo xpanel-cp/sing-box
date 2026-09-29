@@ -255,6 +255,7 @@ func New(options Options) (*Box, error) {
 			saUsers = append(saUsers, sessionadmission.UserLimit{
 				UUID:       saUser.UUID,
 				MaxDevices: saUser.MaxDevices,
+				AllowedIPs: saUser.AllowedIPs,
 			})
 		}
 		admissionOptions := sessionadmission.Options{

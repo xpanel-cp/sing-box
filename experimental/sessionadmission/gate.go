@@ -52,6 +52,21 @@ func (g *Gate) Admit(ctx context.Context, md adapter.InboundContext) (func(), Ad
 	if strings.TrimSpace(md.User) == "" {
 		return noopRelease, AdmissionResult{Admit: true, Reason: ReasonUnlimited}
 	}
+	// Address allowlist, BEFORE the unlimited-user shortcut below.
+	//
+	// The order matters: a user with no device limit returns immediately from
+	// that shortcut, so checking the allowlist after it would let exactly the
+	// accounts with an unlimited device count ignore their address restriction —
+	// the opposite of what an operator who set both would expect.
+	//
+	// This is a definite rejection regardless of the failure mode: the config
+	// says which addresses are permitted, so this is knowledge, not uncertainty.
+	if allower, ok := g.limits.(IPAllowSource); ok {
+		if !allower.IPAllowed(md.User, md.Source.Addr) {
+			return noopRelease, AdmissionResult{Admit: false, Reason: ReasonIPNotAllowed}
+		}
+	}
+
 	// Unlimited user (limit <= 0): no-op, no Acquire call.
 	limit := g.limits.Limit(md.User)
 	if limit <= 0 {

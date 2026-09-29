@@ -41,7 +41,7 @@ on:
       release_tag:
         description: "Release tag to publish to (must match install.sh SINGBOX_VERSION, prefixed with v)"
         required: false
-        default: "v1.13.13"
+        default: "v1.14.0"
         type: string
 
 # Grant the automatic GITHUB_TOKEN write access to repo contents so the publish

@@ -36,10 +36,17 @@ type SessionAdmissionOptions struct {
 	MaxSessions     int    `json:"max_sessions,omitempty"`     // node-side concurrent-session cap (0 = disabled)
 }
 
-// SessionAdmissionUser maps a user UUID to its maximum device count.
+// SessionAdmissionUser maps a user UUID to its maximum device count and,
+// optionally, the addresses it may connect from.
 type SessionAdmissionUser struct {
 	UUID       string `json:"uuid"`
 	MaxDevices int    `json:"max_devices"`
+	// AllowedIPs restricts this user to a set of source addresses. Each entry is
+	// a plain IPv4/IPv6 address or a CIDR. Startup wiring (box.go) forwards this
+	// into sessionadmission.UserLimit.AllowedIPs unchanged; see that struct's
+	// doc comment for the enforcement semantics (empty means unrestricted,
+	// unparseable entries are dropped rather than treated as an error).
+	AllowedIPs []string `json:"allowed_ips,omitempty"`
 }
 
 type CacheFileOptions struct {

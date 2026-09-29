@@ -25,6 +25,7 @@ package sessionadmission
 
 import (
 	"context"
+	"net/netip"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -141,6 +142,13 @@ const (
 	ReasonStoreUnauthenticated AdmissionReason = "STORE_UNAUTHENTICATED"
 	// ReasonUnknownDevice: unidentifiable device; outcome resolved per failure mode.
 	ReasonUnknownDevice AdmissionReason = "UNKNOWN_DEVICE"
+	// ReasonIPNotAllowed: the user is restricted to a set of source addresses
+	// and did not connect from one of them.
+	//
+	// A DEFINITE rejection, not a failure-mode fallback: the configuration
+	// states which addresses are permitted, so this is knowledge rather than
+	// uncertainty — the same class of answer as DEVICE_LIMIT_REACHED.
+	ReasonIPNotAllowed AdmissionReason = "IP_NOT_ALLOWED"
 )
 
 // StoreAuthError is implemented by a SessionStore error that means the store
@@ -178,4 +186,20 @@ type AdmissionResult struct {
 type LimitSource interface {
 	// Limit returns the device limit for a user. 0 or negative means unlimited.
 	Limit(user string) int
+}
+
+// IPAllowSource reports whether a user may connect from a given address.
+//
+// It is a SEPARATE, optional interface rather than a method on LimitSource so
+// every existing implementor keeps compiling and keeps behaving as before: a
+// source that does not implement this imposes no address restriction. The Gate
+// checks for it at the call site.
+//
+// It answers a different question from LimitSource — "may this address connect
+// at all?" rather than "how many devices at once?" — and the two are enforced
+// independently. A permitted address still consumes a device slot.
+type IPAllowSource interface {
+	// IPAllowed reports whether user may connect from addr. A user with no
+	// configured restriction is allowed from anywhere.
+	IPAllowed(user string, addr netip.Addr) bool
 }
