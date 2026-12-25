@@ -274,7 +274,7 @@ func TestProperty6_AdmittedTrueGateAdmits(t *testing.T) {
 		t.Fatal("expected non-nil release on admit")
 	}
 
-	// device_key sent to the manager must be "<sourceIP>|<inbound>|<node_id>".
+	// device_key sent to the manager must be the bare source address.
 	stub.mu.Lock()
 	defer stub.mu.Unlock()
 	if len(stub.acquireReqs) != 1 {
@@ -283,10 +283,18 @@ func TestProperty6_AdmittedTrueGateAdmits(t *testing.T) {
 	got := stub.acquireReqs[0]
 	// The fingerprint is the source address alone — it used to append the
 	// inbound tag, which made one phone with several configs count as several
-	// devices. RemoteStore still appends the node id, so the manager keys per
-	// node and two nodes never share a slot.
-	if want := "192.0.2.1|" + testNodeID; got.GetDeviceKey() != want {
+	// devices. RemoteStore used to append the node id for the same effect
+	// across nodes: one phone with configs on two nodes took two slots. The
+	// node travels in node_id, which is all the manager's per-node accounting
+	// needs, so the key is now the address and nothing else.
+	if want := "192.0.2.1"; got.GetDeviceKey() != want {
 		t.Fatalf("device_key = %q, want %q", got.GetDeviceKey(), want)
+	}
+	if got.GetNodeId() != testNodeID {
+		t.Fatalf("node_id = %q, want %q", got.GetNodeId(), testNodeID)
+	}
+	if got.GetTracksActivity() {
+		t.Fatal("Gate.Admit must acquire WITHOUT activity tracking")
 	}
 	if got.GetMaxDevices() != 2 {
 		t.Fatalf("max_devices = %d, want 2 (from Gate limit)", got.GetMaxDevices())

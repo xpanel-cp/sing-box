@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/sniff"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/experimental/sessionadmission"
 	"github.com/sagernet/sing-box/log"
 	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing-mux"
@@ -85,28 +86,65 @@ func chainClose(orig N.CloseHandlerFunc, release func()) N.CloseHandlerFunc {
 //     dial (R1.1, R1.3).
 //   - On an admit decision it chains the store release onto onClose so the slot
 //     frees when the connection closes (R5.1), and returns ok=true.
-func (r *Router) admitConnection(ctx context.Context, closer io.Closer, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) (N.CloseHandlerFunc, bool) {
+//   - When the gate tracks activity (trackingAdmissionGate) it also returns the
+//     slot's Activity, which the caller MUST wire to the connection with
+//     trackConnActivity / trackPacketConnActivity. It is nil otherwise.
+func (r *Router) admitConnection(ctx context.Context, closer io.Closer, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) (N.CloseHandlerFunc, *sessionadmission.Activity, bool) {
 	if r.admission == nil {
-		return onClose, true
+		return onClose, nil, true
 	}
 	// The Gate wraps ctx with its own 500ms admission deadline; the router
 	// passes only its per-connection context and never sets a timeout.
-	release, res := r.admission.Admit(ctx, metadata)
+	var (
+		release  func()
+		activity *sessionadmission.Activity
+		res      sessionadmission.AdmissionResult
+	)
+	if tracking, ok := r.admission.(trackingAdmissionGate); ok {
+		release, activity, res = tracking.AdmitTracked(ctx, metadata)
+	} else {
+		release, res = r.admission.Admit(ctx, metadata)
+	}
 	if !res.Admit {
 		r.logger.WarnContext(ctx, "session admission rejected: user=", metadata.User, " reason=", res.Reason)
 		N.CloseOnHandshakeFailure(closer, onClose, E.New("session admission: ", string(res.Reason), " for ", metadata.User))
-		return nil, false
+		return nil, nil, false
 	}
-	return chainClose(onClose, release), true
+	return chainClose(onClose, release), activity, true
+}
+
+// trackConnActivity wires an admitted slot's Activity to a stream connection:
+// every read or write marks the device as moving data, and an eviction by the
+// session manager closes the connection. With no Activity the connection is
+// returned unchanged. The counting wrapper is the same CounterConn the V2Ray
+// stats tracker uses, so copy fast paths still see through it.
+func trackConnActivity(conn net.Conn, activity *sessionadmission.Activity) net.Conn {
+	if activity == nil {
+		return conn
+	}
+	activity.OnEvict(func() { _ = conn.Close() })
+	touch := []N.CountFunc{func(int64) { activity.Touch() }}
+	return bufio.NewCounterConn(conn, touch, touch)
+}
+
+// trackPacketConnActivity is trackConnActivity for a packet connection.
+func trackPacketConnActivity(conn N.PacketConn, activity *sessionadmission.Activity) N.PacketConn {
+	if activity == nil {
+		return conn
+	}
+	activity.OnEvict(func() { _ = conn.Close() })
+	touch := []N.CountFunc{func(int64) { activity.Touch() }}
+	return bufio.NewCounterPacketConn(conn, touch, touch)
 }
 
 func (r *Router) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	// Admission guard runs BEFORE routeConnection so a reject never reaches route
 	// selection or the dial path and transfers zero bytes (R1.1, R1.3).
-	onClose, ok := r.admitConnection(ctx, conn, metadata, onClose)
+	onClose, activity, ok := r.admitConnection(ctx, conn, metadata, onClose)
 	if !ok {
 		return
 	}
+	conn = trackConnActivity(conn, activity)
 	err := r.routeConnection(ctx, conn, metadata, onClose)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -253,10 +291,11 @@ func (r *Router) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	// Identical guard to the stream path (R3): the same shared admitConnection
 	// runs BEFORE routePacketConnection so UDP/QUIC rejects also transfer zero
 	// bytes and never reach the dial path (R3.1, R3.2, R3.3).
-	onClose, ok := r.admitConnection(ctx, conn, metadata, onClose)
+	onClose, activity, ok := r.admitConnection(ctx, conn, metadata, onClose)
 	if !ok {
 		return
 	}
+	conn = trackPacketConnActivity(conn, activity)
 	err := r.routePacketConnection(ctx, conn, metadata, onClose)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)

@@ -48,9 +48,24 @@ func NewGate(fp Fingerprinter, store SessionStore, limits LimitSource, failureMo
 // timeout and passes THAT to store.Acquire, so the router never has to set a
 // timeout and every backend times out uniformly.
 func (g *Gate) Admit(ctx context.Context, md adapter.InboundContext) (func(), AdmissionResult) {
+	release, _, res := g.admit(ctx, md, false)
+	return release, res
+}
+
+// AdmitTracked is Admit for a caller that will report the connection's
+// traffic: when the store is an ActivityStore, the admitted slot comes with an
+// Activity the caller MUST wire to the connection (Touch on every read and
+// write, OnEvict to close it). With any other store, or when nothing was
+// acquired (anonymous or unlimited user, rejection), the Activity is nil and
+// the result is exactly Admit's.
+func (g *Gate) AdmitTracked(ctx context.Context, md adapter.InboundContext) (func(), *Activity, AdmissionResult) {
+	return g.admit(ctx, md, true)
+}
+
+func (g *Gate) admit(ctx context.Context, md adapter.InboundContext, track bool) (func(), *Activity, AdmissionResult) {
 	// Empty / whitespace-only user: anonymous inbound, no enforcement.
 	if strings.TrimSpace(md.User) == "" {
-		return noopRelease, AdmissionResult{Admit: true, Reason: ReasonUnlimited}
+		return noopRelease, nil, AdmissionResult{Admit: true, Reason: ReasonUnlimited}
 	}
 	// Address allowlist, BEFORE the unlimited-user shortcut below.
 	//
@@ -63,20 +78,20 @@ func (g *Gate) Admit(ctx context.Context, md adapter.InboundContext) (func(), Ad
 	// says which addresses are permitted, so this is knowledge, not uncertainty.
 	if allower, ok := g.limits.(IPAllowSource); ok {
 		if !allower.IPAllowed(md.User, md.Source.Addr) {
-			return noopRelease, AdmissionResult{Admit: false, Reason: ReasonIPNotAllowed}
+			return noopRelease, nil, AdmissionResult{Admit: false, Reason: ReasonIPNotAllowed}
 		}
 	}
 
 	// Unlimited user (limit <= 0): no-op, no Acquire call.
 	limit := g.limits.Limit(md.User)
 	if limit <= 0 {
-		return noopRelease, AdmissionResult{Admit: true, Reason: ReasonUnlimited}
+		return noopRelease, nil, AdmissionResult{Admit: true, Reason: ReasonUnlimited}
 	}
 
 	device, identified := g.fp.Identify(md)
 	if !identified {
 		// Cannot identify the device: apply the failure mode, tagged UNKNOWN_DEVICE.
-		return noopRelease, AdmissionResult{Admit: g.onUncertain(), Reason: ReasonUnknownDevice}
+		return noopRelease, nil, AdmissionResult{Admit: g.onUncertain(), Reason: ReasonUnknownDevice}
 	}
 
 	// Gate-enforced admission deadline: derived from the caller's ctx so a remote
@@ -84,20 +99,30 @@ func (g *Gate) Admit(ctx context.Context, md adapter.InboundContext) (func(), Ad
 	actx, cancel := context.WithTimeout(ctx, admissionTimeout)
 	defer cancel()
 
-	release, ok, err := g.store.Acquire(actx, md.User, device, limit)
+	var (
+		release  func()
+		activity *Activity
+		ok       bool
+		err      error
+	)
+	if tracking, canTrack := g.store.(ActivityStore); track && canTrack {
+		release, activity, ok, err = tracking.AcquireWithActivity(actx, md.User, device, limit)
+	} else {
+		release, ok, err = g.store.Acquire(actx, md.User, device, limit)
+	}
 	if err != nil {
 		// Store error or timeout (e.g. a remote agent unreachable/slow). Apply the
 		// failure mode; no tracked count changed. A store that refused the node's
 		// CREDENTIAL is reported separately: it is not a timeout, it needs an
 		// operator to fix a secret rather than a network, and collapsing the two
 		// left a node refusing every user with nothing in the log to say why.
-		return noopRelease, AdmissionResult{Admit: g.onUncertain(), Reason: classifyStoreError(err)}
+		return noopRelease, nil, AdmissionResult{Admit: g.onUncertain(), Reason: classifyStoreError(err)}
 	}
 	if !ok {
 		// Definite at-limit decision: reject regardless of failure mode.
-		return noopRelease, AdmissionResult{Admit: false, Reason: ReasonDeviceLimit}
+		return noopRelease, nil, AdmissionResult{Admit: false, Reason: ReasonDeviceLimit}
 	}
-	return release, AdmissionResult{Admit: true, Reason: ReasonAdmitted}
+	return release, activity, AdmissionResult{Admit: true, Reason: ReasonAdmitted}
 }
 
 // onUncertain returns the admit decision dictated by the configured failure

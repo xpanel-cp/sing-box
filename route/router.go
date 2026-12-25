@@ -34,6 +34,15 @@ type admissionGate interface {
 	Admit(ctx context.Context, md adapter.InboundContext) (release func(), result sessionadmission.AdmissionResult)
 }
 
+// trackingAdmissionGate is the optional extension of admissionGate for a gate
+// that can hand back a per-connection Activity (sessionadmission.Gate does).
+// The router wires that Activity to the connection so the session manager
+// learns which devices are moving data and can close one it evicts. A gate
+// without it — every test stub — is used through Admit exactly as before.
+type trackingAdmissionGate interface {
+	AdmitTracked(ctx context.Context, md adapter.InboundContext) (release func(), activity *sessionadmission.Activity, result sessionadmission.AdmissionResult)
+}
+
 type Router struct {
 	ctx               context.Context
 	logger            log.ContextLogger

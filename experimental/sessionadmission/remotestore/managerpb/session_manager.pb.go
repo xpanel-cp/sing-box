@@ -60,15 +60,19 @@ const (
 // (0/absent disables that cap). device_key is OPAQUE (node-composed); the
 // manager keys on it verbatim.
 type AcquireSessionRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	User          string                 `protobuf:"bytes,1,opt,name=user,proto3" json:"user,omitempty"`
-	DeviceKey     string                 `protobuf:"bytes,2,opt,name=device_key,json=deviceKey,proto3" json:"device_key,omitempty"`        // OPAQUE (node-composed); manager keys on it verbatim
-	MaxDevices    int32                  `protobuf:"varint,3,opt,name=max_devices,json=maxDevices,proto3" json:"max_devices,omitempty"`    // 0/absent disables the device cap
-	MaxSessions   int32                  `protobuf:"varint,4,opt,name=max_sessions,json=maxSessions,proto3" json:"max_sessions,omitempty"` // 0/absent disables the session cap
-	NodeId        string                 `protobuf:"bytes,5,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	ConnId        string                 `protobuf:"bytes,6,opt,name=conn_id,json=connId,proto3" json:"conn_id,omitempty"` // unique per-connection; idempotency key
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	User        string                 `protobuf:"bytes,1,opt,name=user,proto3" json:"user,omitempty"`
+	DeviceKey   string                 `protobuf:"bytes,2,opt,name=device_key,json=deviceKey,proto3" json:"device_key,omitempty"`        // OPAQUE (node-composed); manager keys on it verbatim
+	MaxDevices  int32                  `protobuf:"varint,3,opt,name=max_devices,json=maxDevices,proto3" json:"max_devices,omitempty"`    // 0/absent disables the device cap
+	MaxSessions int32                  `protobuf:"varint,4,opt,name=max_sessions,json=maxSessions,proto3" json:"max_sessions,omitempty"` // 0/absent disables the session cap
+	NodeId      string                 `protobuf:"bytes,5,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	ConnId      string                 `protobuf:"bytes,6,opt,name=conn_id,json=connId,proto3" json:"conn_id,omitempty"` // unique per-connection; idempotency key
+	// tracks_activity: the node reports this connection's traffic on renewal
+	// (RenewLeaseRequest.active_lease_id), which makes its device eligible for
+	// idle takeover. Nodes that predate the field send false and never are.
+	TracksActivity bool `protobuf:"varint,7,opt,name=tracks_activity,json=tracksActivity,proto3" json:"tracks_activity,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *AcquireSessionRequest) Reset() {
@@ -141,6 +145,13 @@ func (x *AcquireSessionRequest) GetConnId() string {
 		return x.ConnId
 	}
 	return ""
+}
+
+func (x *AcquireSessionRequest) GetTracksActivity() bool {
+	if x != nil {
+		return x.TracksActivity
+	}
+	return false
 }
 
 type AcquireSessionResponse struct {
@@ -311,9 +322,12 @@ func (x *ReleaseSessionResponse) GetReleased() bool {
 
 // RenewLeaseRequest renews a batch of leases in one call (heartbeat).
 type RenewLeaseRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	LeaseId       []string               `protobuf:"bytes,1,rep,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
-	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"` // owning node (authorization: own-lease rule)
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	LeaseId []string               `protobuf:"bytes,1,rep,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	NodeId  string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"` // owning node (authorization: own-lease rule)
+	// active_lease_id: the subset of lease_id whose connections moved data since
+	// the node's previous renewal (idle takeover). Empty from older nodes.
+	ActiveLeaseId []string `protobuf:"bytes,3,rep,name=active_lease_id,json=activeLeaseId,proto3" json:"active_lease_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -362,10 +376,20 @@ func (x *RenewLeaseRequest) GetNodeId() string {
 	return ""
 }
 
+func (x *RenewLeaseRequest) GetActiveLeaseId() []string {
+	if x != nil {
+		return x.ActiveLeaseId
+	}
+	return nil
+}
+
 type RenewLeaseResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Valid         []string               `protobuf:"bytes,1,rep,name=valid,proto3" json:"valid,omitempty"`     // leases still valid (extended)
-	Expired       []string               `protobuf:"bytes,2,rep,name=expired,proto3" json:"expired,omitempty"` // leases that were unknown/already expired
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Valid   []string               `protobuf:"bytes,1,rep,name=valid,proto3" json:"valid,omitempty"`     // leases still valid (extended)
+	Expired []string               `protobuf:"bytes,2,rep,name=expired,proto3" json:"expired,omitempty"` // leases that were unknown/already expired
+	// evicted: the subset of expired freed by an idle takeover; the node closes
+	// their connections instead of only forgetting the lease.
+	Evicted       []string `protobuf:"bytes,3,rep,name=evicted,proto3" json:"evicted,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -410,6 +434,13 @@ func (x *RenewLeaseResponse) GetValid() []string {
 func (x *RenewLeaseResponse) GetExpired() []string {
 	if x != nil {
 		return x.Expired
+	}
+	return nil
+}
+
+func (x *RenewLeaseResponse) GetEvicted() []string {
+	if x != nil {
+		return x.Evicted
 	}
 	return nil
 }
@@ -789,7 +820,7 @@ var File_session_manager_proto protoreflect.FileDescriptor
 
 const file_session_manager_proto_rawDesc = "" +
 	"\n" +
-	"\x15session_manager.proto\x12\x16xnet.sessionmanager.v1\"\xc6\x01\n" +
+	"\x15session_manager.proto\x12\x16xnet.sessionmanager.v1\"\xef\x01\n" +
 	"\x15AcquireSessionRequest\x12\x12\n" +
 	"\x04user\x18\x01 \x01(\tR\x04user\x12\x1d\n" +
 	"\n" +
@@ -798,7 +829,8 @@ const file_session_manager_proto_rawDesc = "" +
 	"maxDevices\x12!\n" +
 	"\fmax_sessions\x18\x04 \x01(\x05R\vmaxSessions\x12\x17\n" +
 	"\anode_id\x18\x05 \x01(\tR\x06nodeId\x12\x17\n" +
-	"\aconn_id\x18\x06 \x01(\tR\x06connIdJ\x04\b\a\x10\x10\"\x7f\n" +
+	"\aconn_id\x18\x06 \x01(\tR\x06connId\x12'\n" +
+	"\x0ftracks_activity\x18\a \x01(\bR\x0etracksActivityJ\x04\b\b\x10\x10\"\x7f\n" +
 	"\x16AcquireSessionResponse\x12\x1a\n" +
 	"\badmitted\x18\x01 \x01(\bR\badmitted\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x19\n" +
@@ -808,13 +840,15 @@ const file_session_manager_proto_rawDesc = "" +
 	"\blease_id\x18\x01 \x01(\tR\aleaseId\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeIdJ\x04\b\x03\x10\x10\":\n" +
 	"\x16ReleaseSessionResponse\x12\x1a\n" +
-	"\breleased\x18\x01 \x01(\bR\breleasedJ\x04\b\x02\x10\x10\"M\n" +
+	"\breleased\x18\x01 \x01(\bR\breleasedJ\x04\b\x02\x10\x10\"u\n" +
 	"\x11RenewLeaseRequest\x12\x19\n" +
 	"\blease_id\x18\x01 \x03(\tR\aleaseId\x12\x17\n" +
-	"\anode_id\x18\x02 \x01(\tR\x06nodeIdJ\x04\b\x03\x10\x10\"J\n" +
+	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12&\n" +
+	"\x0factive_lease_id\x18\x03 \x03(\tR\ractiveLeaseIdJ\x04\b\x04\x10\x10\"d\n" +
 	"\x12RenewLeaseResponse\x12\x14\n" +
 	"\x05valid\x18\x01 \x03(\tR\x05valid\x12\x18\n" +
-	"\aexpired\x18\x02 \x03(\tR\aexpiredJ\x04\b\x03\x10\x10\"5\n" +
+	"\aexpired\x18\x02 \x03(\tR\aexpired\x12\x18\n" +
+	"\aevicted\x18\x03 \x03(\tR\aevictedJ\x04\b\x04\x10\x10\"5\n" +
 	"\x19GetSessionSnapshotRequest\x12\x12\n" +
 	"\x04user\x18\x01 \x01(\tR\x04userJ\x04\b\x02\x10\x10\"\x8c\x01\n" +
 	"\x1aGetSessionSnapshotResponse\x12\x12\n" +

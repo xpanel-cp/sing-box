@@ -122,7 +122,7 @@ func TestAdmitConnectionNilGatePassthrough(t *testing.T) {
 			var closedWith []error
 			orig := N.CloseHandlerFunc(func(it error) { closedWith = append(closedWith, it) })
 
-			handler, ok := r.admitConnection(context.Background(), conn, adapter.InboundContext{User: "u"}, orig)
+			handler, _, ok := r.admitConnection(context.Background(), conn, adapter.InboundContext{User: "u"}, orig)
 			if !ok {
 				t.Fatal("nil gate must admit (ok=true)")
 			}
@@ -169,7 +169,7 @@ func TestAdmitConnectionPreSessionRejection(t *testing.T) {
 			connA := newConn()
 			var aClosed []error
 			mdA := adapter.InboundContext{User: "u", Inbound: "vless", Source: srcAddr("1.1.1.1")}
-			handlerA, okA := r.admitConnection(ctx, connA, mdA, N.CloseHandlerFunc(func(it error) {
+			handlerA, _, okA := r.admitConnection(ctx, connA, mdA, N.CloseHandlerFunc(func(it error) {
 				aClosed = append(aClosed, it)
 			}))
 			if !okA {
@@ -185,7 +185,7 @@ func TestAdmitConnectionPreSessionRejection(t *testing.T) {
 			connB := newConn()
 			var bClosed []error
 			mdB := adapter.InboundContext{User: "u", Inbound: "vless", Source: srcAddr("2.2.2.2")}
-			handlerB, okB := r.admitConnection(ctx, connB, mdB, N.CloseHandlerFunc(func(it error) {
+			handlerB, _, okB := r.admitConnection(ctx, connB, mdB, N.CloseHandlerFunc(func(it error) {
 				bClosed = append(bClosed, it)
 			}))
 			if okB {
@@ -208,7 +208,7 @@ func TestAdmitConnectionPreSessionRejection(t *testing.T) {
 			// the slot so device B is subsequently admitted.
 			handlerA(nil)
 			connB2 := newConn()
-			_, okB2 := r.admitConnection(ctx, connB2, mdB, N.CloseHandlerFunc(func(error) {}))
+			_, _, okB2 := r.admitConnection(ctx, connB2, mdB, N.CloseHandlerFunc(func(error) {}))
 			if !okB2 {
 				t.Fatal("device B must be admitted after device A's slot is freed")
 			}
@@ -238,10 +238,10 @@ func TestAdmitConnectionCrossProtocolSingleSlot(t *testing.T) {
 	src := srcAddr("1.1.1.1")
 
 	// Same user + same device key on two different inbound protocols → one slot.
-	_, ok1 := r.admitConnection(ctx, &fakeStreamConn{},
+	_, _, ok1 := r.admitConnection(ctx, &fakeStreamConn{},
 		adapter.InboundContext{User: "u", Inbound: "vless", Source: src},
 		N.CloseHandlerFunc(func(error) {}))
-	_, ok2 := r.admitConnection(ctx, &fakeStreamConn{},
+	_, _, ok2 := r.admitConnection(ctx, &fakeStreamConn{},
 		adapter.InboundContext{User: "u", Inbound: "trojan", Source: src},
 		N.CloseHandlerFunc(func(error) {}))
 	if !ok1 || !ok2 {
@@ -252,7 +252,7 @@ func TestAdmitConnectionCrossProtocolSingleSlot(t *testing.T) {
 	}
 
 	// A genuinely different device key for the same user at limit 1 → rejected.
-	_, ok3 := r.admitConnection(ctx, &fakeStreamConn{},
+	_, _, ok3 := r.admitConnection(ctx, &fakeStreamConn{},
 		adapter.InboundContext{User: "u", Inbound: "vless", Source: srcAddr("9.9.9.9")},
 		N.CloseHandlerFunc(func(error) {}))
 	if ok3 {
@@ -262,7 +262,7 @@ func TestAdmitConnectionCrossProtocolSingleSlot(t *testing.T) {
 	// Empty user is admitted as a no-op without consulting the store (R4.4),
 	// leaving the tracked user's count unchanged.
 	before := store.GetUserDeviceCount(ctx, "u")
-	_, ok4 := r.admitConnection(ctx, &fakeStreamConn{},
+	_, _, ok4 := r.admitConnection(ctx, &fakeStreamConn{},
 		adapter.InboundContext{User: "", Source: src},
 		N.CloseHandlerFunc(func(error) {}))
 	if !ok4 {

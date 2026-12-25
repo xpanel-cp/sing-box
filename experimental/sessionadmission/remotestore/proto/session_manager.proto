@@ -88,7 +88,11 @@ message AcquireSessionRequest {
   int32  max_sessions = 4;  // 0/absent disables the session cap
   string node_id     = 5;
   string conn_id     = 6;   // unique per-connection; idempotency key
-  reserved 7 to 15;         // keep field numbers stable/reserved for evolution
+  // tracks_activity: the node reports this connection's traffic on renewal
+  // (RenewLeaseRequest.active_lease_id), which makes its device eligible for
+  // idle takeover. Nodes that predate the field send false and never are.
+  bool   tracks_activity = 7;
+  reserved 8 to 15;         // keep field numbers stable/reserved for evolution
 }
 
 message AcquireSessionResponse {
@@ -116,13 +120,19 @@ message ReleaseSessionResponse {
 message RenewLeaseRequest {
   repeated string lease_id = 1;
   string node_id           = 2; // owning node (authorization: own-lease rule)
-  reserved 3 to 15;
+  // active_lease_id: the subset of lease_id whose connections moved data since
+  // the node's previous renewal (idle takeover). Empty from older nodes.
+  repeated string active_lease_id = 3;
+  reserved 4 to 15;
 }
 
 message RenewLeaseResponse {
   repeated string valid   = 1;  // leases still valid (extended)
   repeated string expired = 2;  // leases that were unknown/already expired
-  reserved 3 to 15;
+  // evicted: the subset of expired freed by an idle takeover; the node closes
+  // their connections instead of only forgetting the lease.
+  repeated string evicted = 3;
+  reserved 4 to 15;
 }
 
 // GetSessionSnapshotRequest asks for the live device/session view of a user.

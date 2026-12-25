@@ -17,10 +17,14 @@
 //
 //   - Acquire → AcquireSession. The single interface limit maps to max_devices;
 //     max_sessions comes from this store's own node-side config (default 0 =
-//     session cap disabled in v1). device_key is composed as
-//     "<deviceKey>|<node_id>" so the manager keys on
-//     "<sourceIP>|<inbound>|<node_id>". Acquire uses the Gate-supplied ctx (the
-//     500ms admission budget) directly and adds NO longer timeout.
+//     session cap disabled in v1). device_key is the Fingerprinter's key
+//     verbatim — the source address — so one phone connected to configs on
+//     several nodes is ONE device to the manager, not one per node. Acquire
+//     uses the Gate-supplied ctx (the 500ms admission budget) directly and adds
+//     NO longer timeout.
+//   - AcquireWithActivity is Acquire with tracks_activity set: the lease's
+//     connection reports traffic through a sessionadmission.Activity, which
+//     makes its device eligible for the manager's idle takeover.
 //   - admitted=true → record the lease locally and return a sync.Once release;
 //     admitted=false → definite reject (noop release, ok=false, nil err);
 //     any RPC error/timeout → (noop release, ok=false, err) so the Gate applies
@@ -28,8 +32,11 @@
 //   - release → ReleaseSession on a FRESH background ctx (~5s), best-effort with
 //     limited retry, fired at most once (sync.Once).
 //   - a single heartbeat goroutine batch-renews ALL live leases every 10s
-//     (≈ TTL/3) via one RenewLease; leases the manager reports expired are
-//     dropped from the local registry.
+//     (≈ TTL/3) via one RenewLease, listing in active_lease_id the tracked
+//     leases whose connections moved data since the previous renewal; leases
+//     the manager reports expired are dropped from the local registry, and
+//     those it reports evicted (freed by an idle takeover) also have their
+//     connections closed.
 //   - Snapshot is a best-effort empty aggregate in v1 (not the hot path);
 //     GetUserDeviceCount / GetUserSessions map GetSessionSnapshot.
 package remotestore
@@ -136,8 +143,10 @@ type RemoteStore struct {
 
 	connSeq atomic.Uint64
 
-	mu     sync.Mutex
-	leases map[string]struct{} // local live-lease registry (lease_id set)
+	mu sync.Mutex
+	// leases is the local live-lease registry: lease_id → the connection's
+	// Activity, or nil for a lease acquired without activity tracking.
+	leases map[string]*sessionadmission.Activity
 
 	stopCh    chan struct{}
 	closeOnce sync.Once
@@ -182,7 +191,7 @@ func New(cfg Config) (*RemoteStore, error) {
 		nodeID:      cfg.NodeID,
 		maxSessions: int32(cfg.MaxSessions),
 		clock:       clock,
-		leases:      make(map[string]struct{}),
+		leases:      make(map[string]*sessionadmission.Activity),
 		stopCh:      make(chan struct{}),
 	}
 
@@ -203,15 +212,30 @@ var noopRelease = func() {}
 // (the 500ms admission budget — no longer timeout is added). See the package
 // doc for the full contract.
 func (r *RemoteStore) Acquire(ctx context.Context, user, deviceKey string, limit int) (func(), bool, error) {
+	release, _, ok, err := r.acquire(ctx, user, deviceKey, limit, false)
+	return release, ok, err
+}
+
+// AcquireWithActivity is Acquire for a connection whose traffic the caller
+// reports through the returned Activity (sessionadmission.ActivityStore).
+func (r *RemoteStore) AcquireWithActivity(ctx context.Context, user, deviceKey string, limit int) (func(), *sessionadmission.Activity, bool, error) {
+	return r.acquire(ctx, user, deviceKey, limit, true)
+}
+
+func (r *RemoteStore) acquire(ctx context.Context, user, deviceKey string, limit int, track bool) (func(), *sessionadmission.Activity, bool, error) {
 	req := &managerpb.AcquireSessionRequest{
 		User: user,
-		// Append node_id so the manager keys on "<sourceIP>|<inbound>|<node_id>".
-		// The caller's deviceKey is already the opaque "<sourceIP>|<inbound>".
-		DeviceKey:   deviceKey + "|" + r.nodeID,
-		MaxDevices:  int32(limit),
-		MaxSessions: r.maxSessions,
-		NodeId:      r.nodeID,
-		ConnId:      r.newConnID(),
+		// The device key goes to the manager VERBATIM. It used to carry
+		// "|<node_id>", which made one phone with configs on two nodes two
+		// devices — the device limit counting configs rather than devices once
+		// more, across nodes this time. The node is already carried in node_id,
+		// and the manager does its per-node accounting from that.
+		DeviceKey:      deviceKey,
+		MaxDevices:     int32(limit),
+		MaxSessions:    r.maxSessions,
+		NodeId:         r.nodeID,
+		ConnId:         r.newConnID(),
+		TracksActivity: track,
 	}
 	resp, err := r.client.AcquireSession(ctx, req)
 	if err != nil {
@@ -219,22 +243,33 @@ func (r *RemoteStore) Acquire(ctx context.Context, user, deviceKey string, limit
 		// is the same either way; classifyRPCError only separates a REFUSED
 		// credential (reported STORE_UNAUTHENTICATED) from an unanswered call
 		// (STORE_TIMEOUT), which are diagnosed in completely different places.
-		return noopRelease, false, classifyRPCError(err)
+		return noopRelease, nil, false, classifyRPCError(err)
 	}
 	if !resp.GetAdmitted() {
 		// Definite reject (reason carried in resp); NOT an uncertain outcome.
-		return noopRelease, false, nil
+		return noopRelease, nil, false, nil
+	}
+	var activity *sessionadmission.Activity
+	if track {
+		activity = sessionadmission.NewActivity()
 	}
 	leaseID := resp.GetLeaseId()
-	r.addLease(leaseID)
-	return r.makeRelease(leaseID), true, nil
+	r.addLease(leaseID, activity)
+	return r.makeRelease(leaseID, activity), activity, true, nil
 }
 
-// makeRelease returns an idempotent (sync.Once-wrapped) release closure.
-func (r *RemoteStore) makeRelease(leaseID string) func() {
+// makeRelease returns an idempotent (sync.Once-wrapped) release closure. It
+// detaches the lease's Activity first, so an eviction that arrives after the
+// connection already closed on its own never touches the connection again.
+func (r *RemoteStore) makeRelease(leaseID string, activity *sessionadmission.Activity) func() {
 	var once sync.Once
 	return func() {
-		once.Do(func() { r.sendRelease(leaseID) })
+		once.Do(func() {
+			if activity != nil {
+				activity.Detach()
+			}
+			r.sendRelease(leaseID)
+		})
 	}
 }
 
@@ -290,18 +325,42 @@ func (r *RemoteStore) heartbeatLoop(interval time.Duration) {
 // there was at least one lease to renew (so the caller can fall back to a
 // standalone NodeHeartbeat when the node is idle), false when there were none.
 func (r *RemoteStore) renewAll() bool {
-	ids := r.snapshotLeases()
-	if len(ids) == 0 {
+	leases := r.snapshotLeases()
+	if len(leases) == 0 {
 		return false
+	}
+	ids := make([]string, 0, len(leases))
+	var active []string
+	var touched []*sessionadmission.Activity
+	for id, activity := range leases {
+		ids = append(ids, id)
+		if activity != nil && activity.TakeActive() {
+			active = append(active, id)
+			touched = append(touched, activity)
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), renewTimeout)
 	defer cancel()
 	resp, err := r.client.RenewLease(ctx, &managerpb.RenewLeaseRequest{
-		LeaseId: ids,
-		NodeId:  r.nodeID,
+		LeaseId:       ids,
+		NodeId:        r.nodeID,
+		ActiveLeaseId: active,
 	})
 	if err != nil {
-		return true // best-effort; a missed heartbeat is recovered next tick
+		// Best-effort; a missed heartbeat is recovered next tick. The traffic
+		// marks taken above go back, so a failed call never makes a busy
+		// connection look idle to the manager on the next one.
+		for _, activity := range touched {
+			activity.Touch()
+		}
+		return true
+	}
+	// An evicted lease is also listed as expired. Close its connection first,
+	// using the Activity captured in the snapshot, then forget it with the rest.
+	for _, evicted := range resp.GetEvicted() {
+		if activity := leases[evicted]; activity != nil {
+			activity.Evict()
+		}
 	}
 	for _, expired := range resp.GetExpired() {
 		r.removeLease(expired)
@@ -379,12 +438,12 @@ func (r *RemoteStore) newConnID() string {
 	return r.nodeID + "-" + strconv.FormatInt(r.clock().UnixNano(), 10) + "-" + strconv.FormatUint(r.connSeq.Add(1), 10)
 }
 
-func (r *RemoteStore) addLease(leaseID string) {
+func (r *RemoteStore) addLease(leaseID string, activity *sessionadmission.Activity) {
 	if leaseID == "" {
 		return
 	}
 	r.mu.Lock()
-	r.leases[leaseID] = struct{}{}
+	r.leases[leaseID] = activity
 	r.mu.Unlock()
 }
 
@@ -394,14 +453,15 @@ func (r *RemoteStore) removeLease(leaseID string) {
 	r.mu.Unlock()
 }
 
-func (r *RemoteStore) snapshotLeases() []string {
+// snapshotLeases copies the registry: lease_id → Activity (nil if untracked).
+func (r *RemoteStore) snapshotLeases() map[string]*sessionadmission.Activity {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	ids := make([]string, 0, len(r.leases))
-	for id := range r.leases {
-		ids = append(ids, id)
+	out := make(map[string]*sessionadmission.Activity, len(r.leases))
+	for id, activity := range r.leases {
+		out[id] = activity
 	}
-	return ids
+	return out
 }
 
 // Compile-time assertion that RemoteStore satisfies sessionadmission.SessionStore.
